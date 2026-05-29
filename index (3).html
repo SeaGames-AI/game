@@ -1,0 +1,346 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+<title>Endless Stair Shooter</title>
+<style>
+  html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#0f0f10;font-family:Arial,Helvetica,sans-serif;touch-action:manipulation;user-select:none}
+  #wrap{width:100vw;height:100vh;display:flex;align-items:center;justify-content:center;background:radial-gradient(circle at center,#2b2626 0%,#151313 60%,#090909 100%)}
+  canvas{display:block;width:min(100vw,calc(100vh*.75));height:min(100vh,calc(100vw/.75));background:#d8c4a5;border-radius:10px;box-shadow:0 0 0 8px #050505,0 18px 60px rgba(0,0,0,.55)}
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="game" width="720" height="960"></canvas></div>
+<script>
+(() => {
+  const canvas = document.getElementById('game');
+  const ctx = canvas.getContext('2d');
+  const W = canvas.width, H = canvas.height;
+  const TAU = Math.PI * 2, DEG = Math.PI / 180;
+  const BASE_Y = 690;
+  const GAP_Y = 280;
+  const STEP = 28;
+  const LEFT_X = 165;
+  const RIGHT_X = 555;
+  const STAIR_LEFT = 196;
+  const STAIR_RIGHT = 476;
+
+  const state = {
+    floor:1, score:0, coins:0, streak:0,
+    bestFloor:Number(localStorage.getItem('continuousStairBestFloor') || 1),
+    bestScore:Number(localStorage.getItem('continuousStairBestScore') || 0),
+    phase:'aim', bullets:[], aimPhase:.24, aimDir:1, aimSpeed:.78, currentAngle:0,
+    cameraY:0, targetCameraY:0, climbT:0, climbCamDelay:.58,
+    shotTimer:0, shake:0, message:'', messageT:0,
+    activeBossHP:0, justEscapedBoss:false, audioReady:false
+  };
+
+  const scene = { hero:null, enemy:null, isBoss:false, lowerFloor:1, lowerSide:'right', upperSide:'left', progressPath:[] };
+
+  const audio = { ctx:null, master:null, music:null, sfx:null, timer:null, step:0 };
+
+  function sideOfFloor(f){ return f % 2 === 1 ? 'right' : 'left'; }
+  function yOfFloor(f){ return BASE_Y - (f - 1) * GAP_Y; }
+  function xOfSide(side){ return side === 'right' ? RIGHT_X : LEFT_X; }
+  function faceForSide(side){ return side === 'right' ? -1 : 1; }
+  function stairStartX(side){ return side === 'right' ? STAIR_RIGHT : STAIR_LEFT; }
+  function clamp(v,a,b){ return Math.max(a, Math.min(b, v)); }
+  function lerp(a,b,t){ return a + (b-a)*t; }
+  function dist(ax,ay,bx,by){ return Math.hypot(ax-bx, ay-by); }
+  function ease(t){ return t < .5 ? 2*t*t : 1 - Math.pow(-2*t+2,2)/2; }
+
+  function initAudio(){
+    if (audio.ctx) return;
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return;
+    audio.ctx = new AC();
+    audio.master = audio.ctx.createGain(); audio.music = audio.ctx.createGain(); audio.sfx = audio.ctx.createGain();
+    audio.master.gain.value = .52; audio.music.gain.value = .15; audio.sfx.gain.value = .34;
+    audio.music.connect(audio.master); audio.sfx.connect(audio.master); audio.master.connect(audio.ctx.destination);
+  }
+  function ensureAudio(){
+    initAudio(); if (!audio.ctx) return;
+    if (audio.ctx.state === 'suspended') audio.ctx.resume();
+    if (!audio.timer) startMusic();
+  }
+  function tone(freq,dur,type='square',vol=.06,slide=0,bus='sfx',delay=0){
+    if (!audio.ctx) return;
+    const t0 = audio.ctx.currentTime + delay;
+    const o = audio.ctx.createOscillator(), g = audio.ctx.createGain();
+    o.type = type; o.frequency.setValueAtTime(freq,t0); if (slide) o.frequency.linearRampToValueAtTime(freq+slide,t0+dur);
+    g.gain.setValueAtTime(.0001,t0); g.gain.exponentialRampToValueAtTime(vol,t0+.01); g.gain.exponentialRampToValueAtTime(.0001,t0+dur);
+    o.connect(g); g.connect(bus==='music'?audio.music:audio.sfx); o.start(t0); o.stop(t0+dur+.03);
+  }
+  function noise(dur=.06,vol=.02,delay=0){
+    if (!audio.ctx) return;
+    const n = Math.floor(audio.ctx.sampleRate*dur), b=audio.ctx.createBuffer(1,n,audio.ctx.sampleRate), d=b.getChannelData(0);
+    for(let i=0;i<n;i++) d[i]=(Math.random()*2-1)*(1-i/n);
+    const s=audio.ctx.createBufferSource(), f=audio.ctx.createBiquadFilter(), g=audio.ctx.createGain(), t0=audio.ctx.currentTime+delay;
+    s.buffer=b; f.type='highpass'; f.frequency.value=900;
+    g.gain.setValueAtTime(.0001,t0); g.gain.exponentialRampToValueAtTime(vol,t0+.005); g.gain.exponentialRampToValueAtTime(.0001,t0+dur);
+    s.connect(f); f.connect(g); g.connect(audio.sfx); s.start(t0); s.stop(t0+dur+.02);
+  }
+  function startMusic(){
+    const lead=[659,784,880,784,698,784,587,659,523,587,659,698,587,523,494,523];
+    const bass=[165,165,196,165,147,165,131,147];
+    const tick=()=>{ const i=audio.step++; tone(lead[i%lead.length],.17,'triangle',.020,-10,'music'); if(i%2===0) tone(bass[(i/2)%bass.length],.32,'sine',.028,0,'music'); };
+    tick(); audio.timer=setInterval(tick,240);
+  }
+  const sfx = {
+    shoot(){ ensureAudio(); tone(820,.08,'square',.055,-320); noise(.04,.018); },
+    hit(){ ensureAudio(); tone(620,.06,'triangle',.05,120); tone(820,.09,'triangle',.025,-80,'sfx',.02); },
+    boss(){ ensureAudio(); tone(300,.08,'sawtooth',.05,100); tone(460,.12,'square',.03,-40,'sfx',.035); },
+    climb(){ ensureAudio(); tone(520,.09,'triangle',.03,80); },
+    coin(){ ensureAudio(); tone(1080,.08,'triangle',.028,120); },
+    miss(){ ensureAudio(); tone(240,.14,'square',.04,-50); },
+    enemy(){ ensureAudio(); tone(420,.08,'sawtooth',.05,-180); noise(.05,.014); },
+    dead(){ ensureAudio(); tone(200,.24,'sawtooth',.05,-120); tone(120,.26,'square',.03,-40,'sfx',.06); }
+  };
+
+  function reset(full=true){
+    if(full){ state.floor=1; state.score=0; state.coins=0; state.streak=0; state.activeBossHP=0; }
+    state.phase='aim'; state.bullets.length=0; state.aimPhase=.24; state.aimDir=1; state.currentAngle=0; state.shotTimer=0; state.shake=0; state.message=''; state.messageT=0; state.climbT=0; state.justEscapedBoss=false;
+    state.cameraY = yOfFloor(state.floor) - BASE_Y; state.targetCameraY = state.cameraY;
+    setupScene();
+  }
+
+  function setupScene(){
+    scene.lowerFloor = state.floor;
+    scene.lowerSide = sideOfFloor(state.floor);
+    scene.upperSide = sideOfFloor(state.floor + 1);
+    const heroY = yOfFloor(state.floor), enemyY = yOfFloor(state.floor + 1);
+    scene.isBoss = state.activeBossHP > 0 || state.floor % 5 === 0;
+    const bossHP = state.activeBossHP > 0 ? state.activeBossHP : 3;
+    scene.hero = { x:xOfSide(scene.lowerSide), y:heroY, face:faceForSide(scene.lowerSide) };
+    scene.enemy = { x:xOfSide(scene.upperSide), y:enemyY, face:faceForSide(scene.upperSide), hp:scene.isBoss?bossHP:1, maxHp:scene.isBoss?3:1, dead:false, wobble:0, escapeT:0 };
+    state.aimPhase = .15 + ((state.floor * 17) % 68) / 100;
+    state.aimDir = state.floor % 2 ? 1 : -1;
+    state.aimSpeed = .74 + Math.min(state.floor,42) * .012;
+    buildPath();
+  }
+
+  function buildPath(){
+    const pts=[];
+    const lowerY = yOfFloor(state.floor), upperY = yOfFloor(state.floor+1);
+    const lowerSide = sideOfFloor(state.floor);
+    const dir = lowerSide === 'right' ? -1 : 1;
+    let x=xOfSide(lowerSide), y=lowerY;
+    pts.push({x,y});
+    x=stairStartX(lowerSide); pts.push({x,y});
+    for(let i=0;i<10;i++){ x += dir*STEP; pts.push({x,y}); y -= STEP; pts.push({x,y}); }
+    x=xOfSide(sideOfFloor(state.floor+1)); pts.push({x,y});
+    y=upperY; pts.push({x,y});
+    scene.progressPath=pts;
+  }
+
+  function gunPoint(ch,kind='hero'){
+    if(kind==='hero') return {x:ch.x + ch.face*34, y:ch.y - 66};
+    return {x:ch.x + ch.face*34, y:ch.y - (scene.isBoss?72:62)};
+  }
+  function enemyCenter(){ return {x:scene.enemy.x, y:scene.enemy.y - (scene.isBoss?74:57)}; }
+  function enemyHitRadius(){ return scene.isBoss ? 70 : 48; }
+  function aimAngle(){
+    const t=state.aimPhase;
+    return scene.lowerSide === 'right' ? lerp(-172,-106,t)*DEG : lerp(-74,-8,t)*DEG;
+  }
+
+  function fire(){
+    ensureAudio();
+    if(state.phase==='dead'){ reset(true); return; }
+    if(state.phase!=='aim') return;
+    const p=gunPoint(scene.hero,'hero'), a=state.currentAngle;
+    state.phase='bullet'; state.bullets.push({x:p.x,y:p.y,vx:Math.cos(a)*1030,vy:Math.sin(a)*1030,life:.78,angle:a});
+    state.shake=4; sfx.shoot();
+  }
+
+  function saveBest(){
+    if(state.floor>state.bestFloor){ state.bestFloor=state.floor; localStorage.setItem('continuousStairBestFloor',String(state.bestFloor)); }
+    if(state.score>state.bestScore){ state.bestScore=state.score; localStorage.setItem('continuousStairBestScore',String(state.bestScore)); }
+  }
+
+  function onHit(){
+    const e=scene.enemy; e.hp -= 1; state.shake = scene.isBoss ? 10 : 6; state.coins += scene.isBoss ? 2 : 1; sfx.coin();
+    if(!scene.isBoss){
+      state.score += 100; state.streak++; state.message=state.streak>=3?'PERFECT':'HIT'; state.messageT=.45; state.activeBossHP=0; sfx.hit(); beginClimb(false); return;
+    }
+    state.score += 180;
+    if(e.hp>0){
+      state.activeBossHP=e.hp; state.justEscapedBoss=true; state.streak++; state.message='BOSS UP'; state.messageT=.50; sfx.boss(); beginClimb(true);
+    } else {
+      state.activeBossHP=0; state.streak++; state.message='BOSS DOWN'; state.messageT=.60; sfx.boss(); beginClimb(false);
+    }
+  }
+
+  function beginClimb(bossEscapes){
+    state.phase='climb'; state.climbT=0; scene.enemy.dead = !bossEscapes && scene.enemy.hp <= 0; scene.enemy.escapeT = bossEscapes ? 0 : 1; state.targetCameraY = state.cameraY; sfx.climb(); saveBest();
+  }
+  function miss(){ if(state.phase!=='bullet') return; state.phase='enemyShot'; state.shotTimer=0; state.streak=0; state.message='MISS'; state.messageT=.34; sfx.miss(); }
+
+  function moveHeroOnPath(t){
+    const pts=scene.progressPath, segs=pts.length-1, f=t*segs, i=Math.min(segs-1,Math.floor(f)), lt=f-i;
+    const a=pts[i], b=pts[i+1]; scene.hero.x=lerp(a.x,b.x,lt); scene.hero.y=lerp(a.y,b.y,lt); scene.hero.face=faceForSide(scene.lowerSide);
+  }
+
+  function update(dt){
+    state.currentAngle=aimAngle(); state.shake=Math.max(0,state.shake-dt*28); state.messageT=Math.max(0,state.messageT-dt); scene.enemy.wobble += dt*5.6;
+    if(state.phase==='aim'){
+      state.targetCameraY = yOfFloor(state.floor) - BASE_Y;
+      state.aimPhase += state.aimDir*state.aimSpeed*dt;
+      if(state.aimPhase>=1){state.aimPhase=1;state.aimDir=-1;} if(state.aimPhase<=0){state.aimPhase=0;state.aimDir=1;}
+    }
+    if(state.phase==='bullet'){
+      const ec=enemyCenter();
+      for(const b of state.bullets){ b.life-=dt; b.x+=b.vx*dt; b.y+=b.vy*dt; if(dist(b.x,b.y,ec.x,ec.y)<enemyHitRadius()){state.bullets.length=0; onHit(); break;} }
+      state.bullets=state.bullets.filter(b=>b.life>0&&b.x>-80&&b.x<W+80&&b.y-state.cameraY>-120&&b.y-state.cameraY<H+80);
+      if(state.phase==='bullet'&&state.bullets.length===0) miss();
+    }
+    if(state.phase==='enemyShot'){
+      if(state.shotTimer===0) sfx.enemy(); state.shotTimer += dt;
+      if(state.shotTimer>.52){ state.phase='dead'; state.shake=14; state.message='ONE SHOT'; state.messageT=99; sfx.dead(); saveBest(); }
+    }
+    if(state.phase==='climb'){
+      state.climbT += dt*1.25; const t=clamp(state.climbT,0,1), et=ease(t); moveHeroOnPath(et);
+      if(t > state.climbCamDelay) state.targetCameraY = lerp(state.cameraY, yOfFloor(state.floor+1) - BASE_Y, (t-state.climbCamDelay)/(1-state.climbCamDelay));
+      if(scene.isBoss && state.justEscapedBoss && scene.enemy.hp>0) scene.enemy.escapeT=et;
+      if(t>=1){ state.floor++; state.justEscapedBoss=false; state.phase='aim'; setupScene(); state.targetCameraY = yOfFloor(state.floor)-BASE_Y; }
+    }
+    state.cameraY += (state.targetCameraY - state.cameraY) * Math.min(1, dt * 7.5);
+  }
+
+  function sx(x){return x;} function sy(y){return y - state.cameraY;}
+  function roundRect(x,y,w,h,r,fill=true,stroke=false){ ctx.beginPath(); ctx.moveTo(x+r,y); ctx.arcTo(x+w,y,x+w,y+h,r); ctx.arcTo(x+w,y+h,x,y+h,r); ctx.arcTo(x,y+h,x,y,r); ctx.arcTo(x,y,x+w,y,r); ctx.closePath(); if(fill)ctx.fill(); if(stroke)ctx.stroke(); }
+
+  function draw(){
+    ctx.save(); ctx.clearRect(0,0,W,H); if(state.shake>0) ctx.translate((Math.random()-.5)*state.shake,(Math.random()-.5)*state.shake);
+    drawBackground(); drawWorldTerrain(); drawDecor(); drawAim(); drawEnemy(); drawHero(); drawBullets(); drawEnemyShot(); drawUI(); drawMessage(); if(state.phase==='dead') drawDead(); ctx.restore();
+  }
+
+  function drawBackground(){
+    const bg=ctx.createLinearGradient(0,0,0,H); bg.addColorStop(0,'#6f5963'); bg.addColorStop(.34,'#8e7878'); bg.addColorStop(.70,'#b8a695'); bg.addColorStop(1,'#d8c4a5'); ctx.fillStyle=bg; ctx.fillRect(0,0,W,H);
+    ctx.globalAlpha=.10; ctx.fillStyle='#513d49'; ctx.beginPath(); ctx.moveTo(0,240); for(let i=0;i<=W;i+=60) ctx.lineTo(i,210+Math.sin(i*.018+state.floor*.8)*20); ctx.lineTo(W,0); ctx.lineTo(0,0); ctx.closePath(); ctx.fill(); ctx.globalAlpha=1;
+  }
+
+  function stairPointsForFloor(f){
+    const lowerSide=sideOfFloor(f), dir=lowerSide==='right'?-1:1; let x=stairStartX(lowerSide), y=yOfFloor(f); const pts=[{x,y}];
+    for(let i=0;i<10;i++){ x+=dir*STEP; pts.push({x,y}); y-=STEP; pts.push({x,y}); }
+    return pts;
+  }
+
+  function drawWorldTerrain(){
+    const startF = Math.max(1, state.floor - 2), endF = state.floor + 7;
+    ctx.lineJoin='round'; ctx.lineCap='round'; ctx.lineWidth=6; ctx.strokeStyle='#080808';
+
+    // broad stacked wall slabs
+    for(let f=startF; f<=endF; f++){
+      const y=sy(yOfFloor(f));
+      const side=sideOfFloor(f);
+      const fill = f%3===0 ? '#746067' : (f%3===1 ? '#d5c4ab' : '#a39291');
+      ctx.fillStyle=fill;
+      ctx.beginPath();
+      if(side==='right'){
+        ctx.moveTo(STAIR_RIGHT,y); ctx.lineTo(W,y); ctx.lineTo(W,y+GAP_Y); ctx.lineTo(0,y+GAP_Y); ctx.lineTo(0,y+88); ctx.lineTo(STAIR_RIGHT-170,y+88); ctx.lineTo(STAIR_RIGHT-170,y); ctx.lineTo(STAIR_RIGHT,y);
+      } else {
+        ctx.moveTo(0,y); ctx.lineTo(STAIR_LEFT,y); ctx.lineTo(STAIR_LEFT+170,y); ctx.lineTo(STAIR_LEFT+170,y+88); ctx.lineTo(W,y+88); ctx.lineTo(W,y+GAP_Y); ctx.lineTo(0,y+GAP_Y);
+      }
+      ctx.closePath(); ctx.fill(); ctx.stroke();
+    }
+
+    // platforms and continuous stairs
+    for(let f=startF; f<=endF; f++){
+      const y=sy(yOfFloor(f));
+      const side=sideOfFloor(f);
+      ctx.strokeStyle='#080808'; ctx.lineWidth=6;
+      ctx.beginPath();
+      if(side==='right'){ ctx.moveTo(STAIR_RIGHT,y); ctx.lineTo(W,y); }
+      else { ctx.moveTo(0,y); ctx.lineTo(STAIR_LEFT,y); }
+      ctx.stroke();
+    }
+
+    for(let f=startF; f<=endF; f++) drawStairSegment(f);
+  }
+
+  function drawStairSegment(f){
+    const pts=stairPointsForFloor(f);
+    const side=sideOfFloor(f), dir=side==='right'?-1:1;
+    // stair tread fills, all connected like a carved wall stair
+    for(let i=0;i<10;i++){
+      const p=pts[i*2];
+      const x = side==='right' ? p.x-STEP : p.x;
+      const y = sy(p.y-STEP);
+      ctx.fillStyle = f%3===1 ? '#c9b79d' : (f%3===2 ? '#8d7a80' : '#b1a096');
+      ctx.fillRect(x,y,STEP,STEP);
+      ctx.fillStyle='rgba(255,245,228,.30)'; ctx.fillRect(x,y,STEP,6);
+      ctx.fillStyle='rgba(0,0,0,.08)'; ctx.fillRect(side==='right'?x+STEP-7:x,y,7,STEP);
+    }
+    // main continuous jagged outline
+    ctx.strokeStyle='#080808'; ctx.lineWidth=6; ctx.beginPath(); ctx.moveTo(pts[0].x, sy(pts[0].y));
+    for(let i=1;i<pts.length;i++) ctx.lineTo(pts[i].x, sy(pts[i].y));
+    ctx.stroke();
+    // subtle inner shadow just beside the stair
+    ctx.strokeStyle='rgba(0,0,0,.10)'; ctx.lineWidth=4; ctx.beginPath(); ctx.moveTo(pts[0].x + dir*9, sy(pts[0].y + 6));
+    for(let i=1;i<pts.length;i++) ctx.lineTo(pts[i].x + dir*9, sy(pts[i].y + 6));
+    ctx.stroke();
+  }
+
+  function drawDecor(){
+    const startF=Math.max(1,state.floor-2), endF=state.floor+5;
+    for(let f=startF; f<=endF; f++){
+      const y=sy(yOfFloor(f)); if(y<-250||y>H+250) continue;
+      const side=sideOfFloor(f); const x=side==='right'?620:70;
+      if(f%2===0) drawWindow(x,y+145, .82, side==='right'?.07:-.07); else drawWindow(side==='right'?70:650,y+145,.82, side==='right'?-.06:.06);
+      drawPebbles(side==='right'?620:54,y+205);
+      if(f===state.floor) drawCactus(side==='right'?646:76,y-2);
+    }
+    ctx.save(); ctx.fillStyle='#2d2426'; roundRect(W-82,30,24,16,3,true,false); ctx.fillStyle='rgba(255,255,180,.11)'; ctx.beginPath(); ctx.moveTo(W-70,46); ctx.lineTo(W-94,134); ctx.lineTo(W-46,134); ctx.closePath(); ctx.fill(); ctx.restore();
+  }
+  function drawWindow(x,y,s=1,rot=0){ ctx.save(); ctx.translate(x,y); ctx.rotate(rot); ctx.scale(s,s); ctx.fillStyle='rgba(105,82,88,.50)'; ctx.strokeStyle='#2a1d22'; ctx.lineWidth=3; ctx.beginPath(); ctx.moveTo(-34,-28); ctx.lineTo(32,-23); ctx.lineTo(24,32); ctx.lineTo(-28,28); ctx.closePath(); ctx.fill(); ctx.stroke(); ctx.strokeStyle='rgba(59,45,50,.5)'; ctx.lineWidth=6; ctx.beginPath(); ctx.moveTo(-8,-22); ctx.lineTo(-10,24); ctx.moveTo(16,-19); ctx.lineTo(12,26); ctx.moveTo(-30,0); ctx.lineTo(28,4); ctx.stroke(); ctx.restore(); }
+  function drawPebbles(x,y){ ctx.fillStyle='#8f7a7b'; [[0,0],[16,5],[31,0]].forEach(([dx,dy])=>roundRect(x+dx,y+dy,14,9,3,true,false)); }
+  function drawCactus(x,y){ ctx.save(); ctx.strokeStyle='#16361d'; ctx.lineWidth=8; ctx.lineCap='round'; ctx.beginPath(); ctx.moveTo(x,y); ctx.lineTo(x,y-54); ctx.moveTo(x,y-32); ctx.lineTo(x-18,y-45); ctx.moveTo(x,y-42); ctx.lineTo(x+18,y-56); ctx.stroke(); ctx.restore(); }
+
+  function drawAim(){
+    if(state.phase!=='aim'&&state.phase!=='bullet') return;
+    const p=gunPoint(scene.hero,'hero'), a=state.currentAngle, len=300, px=sx(p.x), py=sy(p.y);
+    ctx.save(); ctx.fillStyle='rgba(255,255,255,.25)'; ctx.strokeStyle='rgba(255,255,255,.90)'; ctx.lineWidth=3; ctx.beginPath(); ctx.moveTo(px,py); ctx.arc(px,py,len*.78,a-15*DEG,a+15*DEG,false); ctx.closePath(); ctx.fill(); ctx.beginPath(); ctx.moveTo(px,py); ctx.lineTo(px+Math.cos(a)*len,py+Math.sin(a)*len); ctx.stroke(); ctx.restore();
+  }
+
+  function drawCharacter(x,y,face,type='hero',scale=1){
+    ctx.save(); ctx.translate(sx(x),sy(y)); ctx.scale(face*scale,scale); ctx.lineJoin='round'; ctx.lineCap='round'; const outline='#090909';
+    ctx.fillStyle='rgba(0,0,0,.18)'; ctx.beginPath(); ctx.ellipse(0,4,36,10,0,0,TAU); ctx.fill();
+    ctx.strokeStyle=outline; ctx.lineWidth=6; ctx.fillStyle=type==='hero'?'#f08d28':(type==='boss'?'#312c36':'#2b2a31'); roundRect(-28,-24,20,24,8,true,true); roundRect(7,-24,20,24,8,true,true); ctx.fillStyle='#1a191d'; roundRect(-36,-4,32,14,7,true,true); roundRect(2,-4,36,14,7,true,true);
+    ctx.fillStyle=type==='hero'?'#f0e4ce':(type==='boss'?'#81333d':'#f4e7cf'); roundRect(-30,-68,60,50,14,true,true);
+    ctx.strokeStyle=outline; ctx.lineWidth=5; ctx.beginPath(); ctx.moveTo(-6,-67); ctx.lineTo(-6,-74); ctx.moveTo(6,-67); ctx.lineTo(6,-74); ctx.stroke();
+    ctx.fillStyle='#f3c49d'; roundRect(-30,-112,60,52,18,true,true);
+    if(type==='hero'){
+      ctx.fillStyle='#18b5ca'; ctx.strokeStyle=outline; ctx.lineWidth=5; ctx.beginPath(); ctx.moveTo(-30,-110); ctx.lineTo(-47,-122); ctx.lineTo(-26,-120); ctx.lineTo(-12,-135); ctx.lineTo(-8,-118); ctx.lineTo(10,-136); ctx.lineTo(10,-118); ctx.lineTo(32,-128); ctx.lineTo(24,-108); ctx.closePath(); ctx.fill(); ctx.stroke(); ctx.fillStyle='#ff8d1e'; ctx.beginPath(); ctx.moveTo(-45,-122); ctx.lineTo(-28,-118); ctx.lineTo(-16,-130); ctx.lineTo(-13,-118); ctx.closePath(); ctx.fill(); ctx.stroke(); ctx.fillStyle='#191919'; ctx.strokeStyle=outline; ctx.lineWidth=4; roundRect(-31,-96,62,17,6,true,true); ctx.fillStyle='#f6a1c1'; roundRect(-25,-94,22,12,3,true,false); roundRect(6,-94,22,12,3,true,false); ctx.strokeStyle='#8d5a54'; ctx.lineWidth=4; ctx.beginPath(); ctx.moveTo(-8,-73); ctx.lineTo(11,-73); ctx.stroke();
+    } else {
+      ctx.fillStyle=type==='boss'?'#171318':'#232d30'; ctx.strokeStyle=outline; ctx.lineWidth=5; roundRect(-36,-124,72,18,7,true,true); ctx.beginPath(); ctx.moveTo(-22,-108); ctx.lineTo(-18,-140); ctx.lineTo(18,-144); ctx.lineTo(24,-108); ctx.closePath(); ctx.fill(); ctx.stroke(); ctx.fillStyle='#151515'; roundRect(-25,-92,50,16,5,true,true); ctx.fillStyle=type==='boss'?'#ffd22f':'#f45b3f'; roundRect(-20,-90,40,12,3,true,false);
+    }
+    ctx.strokeStyle=outline; ctx.lineWidth=8; ctx.beginPath(); ctx.moveTo(12,-60); ctx.lineTo(45,-63); ctx.stroke(); ctx.fillStyle='#8c96a5'; ctx.strokeStyle=outline; ctx.lineWidth=5; roundRect(33,-75,48,22,5,true,true); ctx.fillStyle='#616a79'; roundRect(64,-69,18,11,3,true,true); ctx.fillStyle='#111'; ctx.fillRect(79,-66,8,5); ctx.restore();
+  }
+  function drawHero(){ drawCharacter(scene.hero.x,scene.hero.y,scene.hero.face,'hero',1); }
+  function drawEnemy(){
+    if(scene.enemy.dead) return; let x=scene.enemy.x, y=scene.enemy.y+Math.sin(scene.enemy.wobble)*1.6;
+    if(scene.isBoss && state.phase==='climb' && state.activeBossHP>0){ const t=scene.enemy.escapeT, dir=scene.upperSide==='right'?1:-1; x=lerp(scene.enemy.x,scene.enemy.x+dir*42,t); y=lerp(scene.enemy.y,scene.enemy.y-52,t); }
+    drawCharacter(x,y,scene.enemy.face,scene.isBoss?'boss':'enemy',scene.isBoss?1.28:1); if(scene.isBoss) drawBossHP(x,y);
+  }
+  function drawBossHP(x,y){ const bx=sx(x)-66, by=sy(y)-176; ctx.fillStyle='rgba(0,0,0,.50)'; roundRect(bx,by,132,18,9,true,false); for(let i=0;i<3;i++){ ctx.fillStyle=i<scene.enemy.hp?'#ff3f55':'#6b4045'; roundRect(bx+6+i*40,by+4,34,10,5,true,false); } }
+  function drawBullets(){ for(const b of state.bullets){ const x=sx(b.x), y=sy(b.y); ctx.fillStyle='#ffea70'; ctx.strokeStyle='#151515'; ctx.lineWidth=3; ctx.beginPath(); ctx.arc(x,y,8.5,0,TAU); ctx.fill(); ctx.stroke(); ctx.strokeStyle='rgba(255,234,112,.55)'; ctx.lineWidth=7; ctx.beginPath(); ctx.moveTo(x-Math.cos(b.angle)*18,y-Math.sin(b.angle)*18); ctx.lineTo(x,y); ctx.stroke(); } }
+  function drawEnemyShot(){ if(state.phase!=='enemyShot'&&state.phase!=='dead') return; const t=clamp(state.shotTimer/.5,0,1), ep=gunPoint(scene.enemy,'enemy'), hp=gunPoint(scene.hero,'hero'); ctx.strokeStyle=state.phase==='dead'?'rgba(255,35,35,.75)':'rgba(255,50,50,.95)'; ctx.lineWidth=5+Math.sin(t*Math.PI)*5; ctx.beginPath(); ctx.moveTo(sx(ep.x),sy(ep.y)); ctx.lineTo(sx(lerp(ep.x,hp.x,t)),sy(lerp(ep.y,hp.y,t))); ctx.stroke(); ctx.fillStyle='#ff3131'; ctx.beginPath(); ctx.arc(sx(lerp(ep.x,hp.x,t)),sy(lerp(ep.y,hp.y,t)),8,0,TAU); ctx.fill(); }
+  function drawUI(){
+    ctx.textBaseline='top'; ctx.font='900 58px Arial'; ctx.lineWidth=8; ctx.strokeStyle='rgba(0,0,0,.28)'; ctx.fillStyle='#ffd31e'; ctx.strokeText(String(state.score),30,28); ctx.fillText(String(state.score),30,28);
+    ctx.fillStyle='rgba(0,0,0,.28)'; roundRect(W/2-78,24,156,42,18,true,false); ctx.textAlign='center'; ctx.font='800 24px Arial'; ctx.fillStyle='#fff6d5'; ctx.fillText('FLOOR '+state.floor,W/2,34);
+    ctx.textAlign='left'; ctx.fillStyle='#ffd31e'; ctx.strokeStyle='#fff4b3'; ctx.lineWidth=4; ctx.beginPath(); ctx.arc(W-90,56,20,0,TAU); ctx.fill(); ctx.stroke(); ctx.fillStyle='#fff6c5'; ctx.font='900 22px Arial'; ctx.fillText('V',W-99,41); ctx.font='900 40px Arial'; ctx.fillStyle='#fff'; ctx.fillText(String(state.coins),W-58,35);
+    ctx.font='800 20px Arial'; ctx.fillStyle='rgba(0,0,0,.52)'; ctx.fillText('BEST FLOOR '+state.bestFloor,28,102); ctx.fillText('BEST SCORE '+state.bestScore,28,126);
+  }
+  function drawMessage(){ if(state.messageT<=0||state.phase==='dead') return; ctx.save(); ctx.globalAlpha=clamp(state.messageT*2.2,0,1); ctx.textAlign='center'; ctx.textBaseline='middle'; ctx.font='900 54px Arial'; ctx.lineWidth=8; ctx.strokeStyle='rgba(0,0,0,.52)'; ctx.fillStyle=state.message==='MISS'?'#ff5a5a':'#fff27a'; ctx.strokeText(state.message,W/2,170); ctx.fillText(state.message,W/2,170); ctx.restore(); }
+  function drawDead(){ ctx.fillStyle='rgba(0,0,0,.54)'; ctx.fillRect(0,0,W,H); ctx.textAlign='center'; ctx.textBaseline='middle'; ctx.font='900 72px Arial'; ctx.lineWidth=10; ctx.strokeStyle='#000'; ctx.fillStyle='#ffd834'; ctx.strokeText('ONE SHOT',W/2,H/2-46); ctx.fillText('ONE SHOT',W/2,H/2-46); ctx.font='800 30px Arial'; ctx.lineWidth=5; ctx.fillStyle='#fff'; ctx.strokeText('TAP TO RESTART',W/2,H/2+30); ctx.fillText('TAP TO RESTART',W/2,H/2+30); }
+
+  let last=performance.now(); function loop(now){ const dt=Math.min(.033,(now-last)/1000); last=now; update(dt); draw(); requestAnimationFrame(loop); }
+  canvas.addEventListener('pointerdown',e=>{e.preventDefault(); fire();},{passive:false});
+  window.addEventListener('keydown',e=>{ if(e.code==='Space'||e.code==='Enter'){e.preventDefault(); fire();} if(e.code==='KeyR'){e.preventDefault(); reset(true);} });
+  reset(true); requestAnimationFrame(loop);
+})();
+</script>
+</body>
+</html>
